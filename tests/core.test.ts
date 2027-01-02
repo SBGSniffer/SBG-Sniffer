@@ -116,7 +116,11 @@ test("announcements start discussion threads from the sent message", async () =>
   } | undefined;
   let threadCreateCalls = 0;
   const sentMessageId = "123456789012345678";
-  const attachment = { id: "existing-image" };
+  const attachment = {
+    id: "existing-image",
+    name: "cover.jpg",
+    url: "https://cdn.discordapp.com/attachments/111/222/cover.jpg",
+  };
   const threadMessages: unknown[] = [];
   let threadDeleteCalls = 0;
   const thread = {
@@ -161,7 +165,8 @@ test("announcements start discussion threads from the sent message", async () =>
       title: "Episode 42",
       header: "New episode",
       body: "Read the latest episode.",
-      imageUrls: [],
+      imageUrls: ["attachment://cover.jpg"],
+      imageFiles: [{ name: "cover.jpg", data: Buffer.from("cover"), contentType: "image/jpeg" }],
       sourceUrl: "https://example.com/episode",
       sourceLabel: "Read",
       comments: [{ author: "reader", body: "Great episode!", likes: 4 }],
@@ -179,6 +184,8 @@ test("announcements start discussion threads from the sent message", async () =>
     assert.match(editedComponents, /"label":"💬 Discussion"/);
     assert.match(editedComponents, /"style":5/);
     assert.match(editedComponents, /https:\/\/discord\.com\/channels\/987654321098765432\/123456789012345678/);
+    assert.match(editedComponents, /https:\/\/cdn\.discordapp\.com\/attachments\/111\/222\/cover\.jpg/);
+    assert.doesNotMatch(editedComponents, /attachment:\/\/cover\.jpg/);
     assert.deepEqual(editOptions.attachments, [attachment]);
     assert.equal(threadMessages.length, 2);
     assert.match(JSON.stringify(threadMessages[1]), /Top Comments #1–#1/);

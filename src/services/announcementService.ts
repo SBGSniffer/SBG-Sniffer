@@ -46,13 +46,17 @@ function gallery(urls: string[]): MediaGalleryBuilder {
   return result;
 }
 
-function feedContainer(data: Announcement, discussionUrl?: string): ContainerBuilder {
+function feedContainer(
+  data: Announcement,
+  discussionUrl?: string,
+  imageUrls: string[] = data.imageUrls,
+): ContainerBuilder {
   const card = new ContainerBuilder()
     .setAccentColor(RED)
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(data.header))
     .addSeparatorComponents(new SeparatorBuilder())
     .addTextDisplayComponents(new TextDisplayBuilder().setContent(data.body));
-  if (data.imageUrls.length) card.addMediaGalleryComponents(gallery(data.imageUrls));
+  if (imageUrls.length) card.addMediaGalleryComponents(gallery(imageUrls));
   const buttons = [new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(data.sourceLabel).setURL(data.sourceUrl)];
   if (data.secondaryUrl && data.secondaryLabel) {
     buttons.push(new ButtonBuilder().setStyle(ButtonStyle.Link).setLabel(data.secondaryLabel).setURL(data.secondaryUrl));
@@ -126,9 +130,20 @@ export async function sendAnnouncement(client: Client, data: Announcement): Prom
     const state = await loadState();
     state.message_threads[sentMessage.id] = thread.id;
     await saveState(state);
+    const attachments = [...sentMessage.attachments.values()];
+    const imageUrls = data.imageUrls.flatMap((url) => {
+      if (!url.startsWith("attachment://")) return [url];
+      const filename = url.slice("attachment://".length);
+      const attachment = attachments.find((item) => item.name === filename);
+      if (!attachment) {
+        console.warn(`Announcement media ${filename} has no uploaded attachment; omitting it from the edited container.`);
+        return [];
+      }
+      return [attachment.url];
+    });
     await sentMessage.edit({
-      components: [feedContainer(data, `https://discord.com/channels/${sentMessage.guildId}/${thread.id}`)],
-      attachments: [...sentMessage.attachments.values()],
+      components: [feedContainer(data, `https://discord.com/channels/${sentMessage.guildId}/${thread.id}`, imageUrls)],
+      attachments,
     });
     await thread.send("👃 *Fresh drop detected!* The trail's warm—bring your theories, phantom survival plans, and favorite panel reactions below. 🚌");
     for (const card of commentCards(data.comments ?? [], data.sourceUrl)) {
