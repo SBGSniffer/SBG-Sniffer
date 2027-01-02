@@ -1,6 +1,7 @@
 import {
   Client,
   GatewayIntentBits,
+  Partials,
   REST,
   Routes,
 } from "discord.js";
@@ -13,6 +14,7 @@ import { configureLogging } from "./utils/logger.js";
 configureLogging();
 
 export const client = new Client({
+  partials: [Partials.Message, Partials.Channel],
   intents: [
     GatewayIntentBits.Guilds,
     GatewayIntentBits.GuildMembers,

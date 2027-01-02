@@ -8,10 +8,12 @@ import { commentCards, sendAnnouncement } from "../src/services/announcementServ
 import { handleWhoisButton, whoisPanel } from "../src/commands/public.js";
 import { inspectBanner, renderAnimatedMemberCard } from "../src/services/imageService.js";
 import {
+  fetchInstagramPostComments,
   fetchInstagramPostPreview,
   fetchInstagramPosts,
   fetchInstagramStories,
   filterNewerInstagramPosts,
+  instagramCommentCard,
   selectInstagramStories,
   selectInstagramArchivePosts,
   type InstagramStory,
@@ -19,7 +21,7 @@ import {
 import { extractEpisodeId, scrapeEpisodes } from "../src/services/webtoonService.js";
 import { registerEvents } from "../src/events/registerEvents.js";
 import { hasAdminRole, hasOwnerRole } from "../src/utils/permissions.js";
-import { loadState, STATE_FILE } from "../src/utils/state.js";
+import { loadState, saveState, STATE_FILE } from "../src/utils/state.js";
 import sharp from "sharp";
 import gifenc from "gifenc";
 
@@ -84,6 +86,22 @@ test("component comment snapshots split at 15 comments and retain the source lin
   assert.match(rendered, /https:\/\/example\.com\/comments/);
 });
 
+test("Instagram comment snapshots cap at 15 and retain the permalink", () => {
+  const comments = Array.from({ length: 16 }, (_, index) => ({
+    author: `instagram-reader-${index}`,
+    body: `Instagram comment ${index}`,
+    likes: index,
+  }));
+  const card = instagramCommentCard(comments, "post1234");
+  assert.ok(card);
+  const rendered = JSON.stringify(card.toJSON());
+  assert.match(rendered, /Top Comments #1–#15/);
+  assert.match(rendered, /@instagram-reader-0/);
+  assert.match(rendered, /@instagram-reader-14/);
+  assert.doesNotMatch(rendered, /@instagram-reader-15/);
+  assert.match(rendered, /https:\/\/www\.instagram\.com\/p\/post1234\//);
+});
+
 test("announcements start discussion threads from the sent message", async () => {
   let previousState: Buffer | undefined;
   try {
@@ -99,10 +117,11 @@ test("announcements start discussion threads from the sent message", async () =>
   let threadCreateCalls = 0;
   const sentMessageId = "123456789012345678";
   const attachment = { id: "existing-image" };
+  const threadMessages: unknown[] = [];
   let threadDeleteCalls = 0;
   const thread = {
     id: sentMessageId,
-    send: async () => undefined,
+    send: async (message?: unknown) => { threadMessages.push(message); },
     delete: async () => { threadDeleteCalls += 1; },
   };
   const sentMessage = {
@@ -145,6 +164,7 @@ test("announcements start discussion threads from the sent message", async () =>
       imageUrls: [],
       sourceUrl: "https://example.com/episode",
       sourceLabel: "Read",
+      comments: [{ author: "reader", body: "Great episode!", likes: 4 }],
       thread: true,
     });
 
@@ -160,6 +180,9 @@ test("announcements start discussion threads from the sent message", async () =>
     assert.match(editedComponents, /"style":5/);
     assert.match(editedComponents, /https:\/\/discord\.com\/channels\/987654321098765432\/123456789012345678/);
     assert.deepEqual(editOptions.attachments, [attachment]);
+    assert.equal(threadMessages.length, 2);
+    assert.match(JSON.stringify(threadMessages[1]), /Top Comments #1–#1/);
+    assert.match(JSON.stringify(threadMessages[1]), /https:\/\/example\.com\/episode/);
     assert.equal((await loadState()).message_threads[sentMessageId], thread.id);
 
     const listeners = new Map<string, (...args: unknown[]) => unknown>();
@@ -168,6 +191,12 @@ test("announcements start discussion threads from the sent message", async () =>
         listeners.set(event, listener);
         return this;
       },
+      channels: {
+        fetch: async (id: string) => {
+          assert.equal(id, thread.id);
+          return { isThread: () => true, delete: thread.delete };
+        },
+      },
     } as unknown as Client;
     registerEvents(eventClient);
     const deleteHandler = listeners.get(Events.MessageDelete);
@@ -175,10 +204,7 @@ test("announcements start discussion threads from the sent message", async () =>
     await deleteHandler({
       id: sentMessageId,
       channelId: "111",
-      channel: { threads: { fetch: async (id: string) => {
-        assert.equal(id, thread.id);
-        return thread;
-      } } },
+      client: eventClient,
     } as unknown as Message);
     assert.equal(threadDeleteCalls, 1);
     assert.equal((await loadState()).message_threads[sentMessageId], undefined);
@@ -245,7 +271,7 @@ test("WEBTOON scraping stops after page 15 even when every page is unique", asyn
   }
 });
 
-test("Instagram uses authenticated profile parsing and browser-cookie preview requests", async () => {
+test("Instagram uses Instaloader profile parsing and original preview requests", async () => {
   const originalFetch = globalThis.fetch;
   const previousSession = process.env.IG_SESSIONID;
   const previousCookie = process.env.IG_COOKIE;
@@ -254,15 +280,15 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
   let requests = 0;
   let oembedRequests = 0;
   const postPageRequests: string[] = [];
-  const shortcodePageCounts = new Map<string, number>();
-  const post = (shortcode: string, caption: string, takenAt: number, mediaType: number) => ({
+  const profileCookies = "sessionid=; mid=; ig_pr=1; ig_vw=1920; csrftoken=; s_network=; ds_user_id=";
+  const post = (shortcode: string, caption: string, takenAt: number, isCarousel = false) => ({
     code: shortcode,
     shortcode,
     caption: { text: caption },
     taken_at: takenAt,
-    media_type: mediaType,
+    owner: { id: "7654321" },
     image_versions2: { candidates: [{ url: `https://example.com/${shortcode}-embedded.jpg` }] },
-    ...(mediaType === 8 ? {
+    ...(isCarousel ? {
       carousel_media: [1, 2, 3].map((index) => ({
         media_type: 1,
         image_versions2: { candidates: [{ url: `https://example.com/${shortcode}-slide-${index}.jpg` }] },
@@ -275,11 +301,11 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
         shortcode,
         shortcode === "post1234" ? "Full caption from profile JSON" : "Reel caption from profile JSON",
         shortcode === "post1234" ? 1_700_000_000 : 1_700_000_100,
-        shortcode === "post1234" ? 1 : 8,
+        shortcode === "reel4567",
       ),
     } } } },
   })}</script>`;
-  const profileHtml = `<a href="/p/post1234/">Post</a><a href="/reel/reel4567/">Reel</a><a href="/p/en_US/">English locale</a><a href="/reel/id_ID/">Indonesian locale</a><a href="/p/short/">Short slug</a><a href="/p/bad_code_123/">Underscore slug</a><script type="application/json">${JSON.stringify({
+  const profileHtml = `<script type="application/json">${JSON.stringify({
     __bbox: { result: { data: { xig_user_by_username: {
       polaris_ordered_timeline_connection: {
         edges: [
@@ -293,57 +319,158 @@ test("Instagram uses authenticated profile parsing and browser-cookie preview re
     requests += 1;
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
+    if (url.pathname === "/lilredbeany/") {
+      assert.equal(url.toString(), "https://www.instagram.com/lilredbeany/");
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/142/);
+      assert.equal(headers.get("accept"), "text/html");
+      assert.equal(headers.get("sec-fetch-dest"), "document");
+      assert.equal(headers.get("x-ig-app-id"), "936619743392459");
+      assert.equal(headers.get("cookie"), profileCookies);
+      return new Response(profileHtml, { status: 200 });
+    }
+    if (url.pathname === "/p/post1234/" && headers.get("cookie") === profileCookies) {
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/142/);
+      return new Response(metadataHtml("post1234"), { status: 200 });
+    }
+    if (url.pathname === "/p/reel4567/" && headers.get("cookie") === profileCookies) {
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/142/);
+      return new Response(metadataHtml("reel4567"), { status: 200 });
+    }
     if (url.pathname === "/p/post1234/") {
       postPageRequests.push("post1234");
-      assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
-      assert.equal(headers.get("x-ig-app-id"), "936619743392459");
-      assert.equal(headers.get("x-asbd-id"), "359341");
-      assert.equal(headers.get("x-csrftoken"), null);
-      const count = shortcodePageCounts.get("post1234") ?? 0;
-      shortcodePageCounts.set("post1234", count + 1);
-      if (count === 0) return new Response(metadataHtml("post1234"), { status: 200 });
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/131/);
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session");
       return new Response(`<meta property="og:image" content="https://example.com/post1234-highres.jpg">`, { status: 200 });
     }
     if (url.pathname === "/p/reel4567/") {
       postPageRequests.push("reel4567");
-      assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
-      const count = shortcodePageCounts.get("reel4567") ?? 0;
-      shortcodePageCounts.set("reel4567", count + 1);
-      if (count === 0) return new Response(metadataHtml("reel4567"), { status: 200 });
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/131/);
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session");
       return new Response("<html></html>", { status: 200 });
     }
     if (url.pathname === "/api/v1/oembed/") {
       oembedRequests += 1;
       assert.equal(url.toString(), "https://www.instagram.com/api/v1/oembed/?url=https%3A%2F%2Fwww.instagram.com%2Fp%2Freel4567%2F");
-      assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
+      assert.match(headers.get("user-agent") ?? "", /Chrome\/131/);
+      assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session");
       return Response.json({ thumbnail_url: "https://example.com/reel4567-thumbnail.jpg" }, { status: 200 });
     }
-    assert.equal(url.toString(), "https://www.instagram.com/lilredbeany/");
-    assert.match(headers.get("user-agent") ?? "", /Firefox\/133/);
-    assert.equal(headers.get("accept"), "*/*");
-    assert.equal(headers.get("origin"), "https://www.instagram.com");
-    assert.equal(headers.get("x-ig-app-id"), "936619743392459");
-    assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
-    return new Response(profileHtml, { status: 200 });
+    throw new Error(`Unexpected Instagram request: ${url}`);
   }) as typeof fetch;
 
   try {
     const posts = await fetchInstagramPosts(5);
     assert.equal(requests, 3);
     assert.equal(oembedRequests, 0);
-    assert.deepEqual(postPageRequests, ["post1234", "reel4567"]);
+    assert.deepEqual(postPageRequests, []);
     assert.equal(posts.find((post) => post.shortcode === "post1234")?.caption, "Full caption from profile JSON");
     assert.equal(posts.find((post) => post.shortcode === "post1234")?.imageUrls[0], "https://example.com/post1234-embedded.jpg");
+    assert.equal(posts.find((post) => post.shortcode === "post1234")?.ownerId, "7654321");
     assert.equal(posts.find((post) => post.shortcode === "reel4567")?.caption, "Reel caption from profile JSON");
     assert.equal(posts.find((post) => post.shortcode === "reel4567")?.imageUrls[0], "https://example.com/reel4567-slide-1.jpg");
     assert.equal(await fetchInstagramPostPreview("post1234", process.env.IG_SESSIONID!), "https://example.com/post1234-highres.jpg");
     assert.equal(await fetchInstagramPostPreview("reel4567", process.env.IG_SESSIONID!), "https://example.com/reel4567-thumbnail.jpg");
     assert.equal(requests, 6);
     assert.equal(oembedRequests, 1);
-    assert.deepEqual(postPageRequests, ["post1234", "reel4567", "post1234", "reel4567"]);
+    assert.deepEqual(postPageRequests, ["post1234", "reel4567"]);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousSession === undefined) delete process.env.IG_SESSIONID;
+    else process.env.IG_SESSIONID = previousSession;
+    if (previousCookie === undefined) delete process.env.IG_COOKIE;
+    else process.env.IG_COOKIE = previousCookie;
+  }
+});
+
+test("Instagram comment JSON is recursively parsed and capped at 15", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousSession = process.env.IG_SESSIONID;
+  const previousCookie = process.env.IG_COOKIE;
+  process.env.IG_SESSIONID = "123%3Atest-session";
+  delete process.env.IG_COOKIE;
+  let requests = 0;
+  globalThis.fetch = (async (input, init) => {
+    requests += 1;
+    assert.equal(String(input), "https://www.instagram.com/p/post1234/?__a=1&__d=dis");
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("cookie"), "sessionid=123%3Atest-session; ds_user_id=123");
+    assert.equal(headers.get("x-csrftoken"), null);
+    return Response.json({
+      data: {
+        edge_media_to_preview_comment: {
+          edges: Array.from({ length: 20 }, (_, index) => ({
+            node: {
+              ...(index % 2 ? { user: { username: `reader-${index}` } } : { owner: { username: `reader-${index}` } }),
+              text: `Comment ${index}`,
+              ...(index % 2 ? { like_count: index } : { comment_like_count: index }),
+            },
+          })),
+        },
+      },
+    });
+  }) as typeof fetch;
+
+  try {
+    const comments = await fetchInstagramPostComments("post1234");
+    assert.equal(requests, 1);
+    assert.equal(comments.length, 15);
+    assert.deepEqual(comments[0], { author: "reader-0", body: "Comment 0", likes: 0 });
+    assert.deepEqual(comments[14], { author: "reader-14", body: "Comment 14", likes: 14 });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (previousSession === undefined) delete process.env.IG_SESSIONID;
+    else process.env.IG_SESSIONID = previousSession;
+    if (previousCookie === undefined) delete process.env.IG_COOKIE;
+    else process.env.IG_COOKIE = previousCookie;
+  }
+});
+
+test("Instagram comment extraction falls back to HTML scripts and tolerates missing comments", async () => {
+  const originalFetch = globalThis.fetch;
+  const previousSession = process.env.IG_SESSIONID;
+  const previousCookie = process.env.IG_COOKIE;
+  delete process.env.IG_SESSIONID;
+  process.env.IG_COOKIE = "sessionid=browser-session; csrftoken=csrf-token; ds_user_id=42";
+  const requestedUrls: string[] = [];
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input));
+    requestedUrls.push(url.toString());
+    const headers = new Headers(init?.headers);
+    assert.equal(headers.get("cookie"), process.env.IG_COOKIE);
+    assert.equal(headers.get("x-csrftoken"), "csrf-token");
+    if (url.search) return Response.json({ data: {} });
+    if (url.pathname === "/p/reel4567/") {
+      return new Response(`<script type="application/json">${JSON.stringify({
+        data: {
+          reels_media: [{
+            comments: {
+              edges: [{
+                node: {
+                  user: { username: "html-reader" },
+                  text: "Comment from HTML payload",
+                  comment_like_count: 9,
+                },
+              }],
+            },
+          }],
+        },
+      })}</script>`, { status: 200 });
+    }
+    return new Response("<html></html>", { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const comments = await fetchInstagramPostComments("reel4567");
+    assert.deepEqual(comments, [{
+      author: "html-reader",
+      body: "Comment from HTML payload",
+      likes: 9,
+    }]);
+    assert.deepEqual(requestedUrls, [
+      "https://www.instagram.com/p/reel4567/?__a=1&__d=dis",
+      "https://www.instagram.com/p/reel4567/",
+    ]);
+    assert.deepEqual(await fetchInstagramPostComments("empty1234"), []);
   } finally {
     globalThis.fetch = originalFetch;
     if (previousSession === undefined) delete process.env.IG_SESSIONID;
@@ -410,8 +537,20 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
     taken_at: 1_700_000_200,
     expiring_at: Math.floor(Date.now() / 1_000) + 3_600,
     video_versions: [
-      { url: "https://example.com/video-low.mp4", width: 640, height: 1136, bitrate: 100 },
-      { url: "https://example.com/video-high.mp4", width: 1080, height: 1920, bitrate: 500 },
+      {
+        url: "https://example.com/video-low.mp4",
+        thumbnail_url: "https://example.com/video-low.jpg",
+        width: 640,
+        height: 1136,
+        bitrate: 100,
+      },
+      {
+        url: "https://example.com/video-high.mp4",
+        thumbnail_url: "https://example.com/video-high.jpg",
+        width: 1080,
+        height: 1920,
+        bitrate: 500,
+      },
     ],
   };
   const thirdStory = {
@@ -507,12 +646,11 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
     assert.equal(pageStories.length, 3);
     assert.equal(pageStories[0]?.id, "story-page_12345");
     assert.equal(pageStories[0]?.caption, "From the Stories page");
-    assert.deepEqual(pageStories[0]?.imageUrls, [
-      "https://example.com/story-highres.jpg",
-      "https://example.com/story-small.jpg",
-    ]);
+    assert.equal(pageStories[0]?.imageUrl, "https://example.com/story-highres.jpg");
     assert.equal(pageStories[1]?.id, "story-video_12345");
+    assert.equal(pageStories[1]?.imageUrl, "https://example.com/video-high.jpg");
     assert.equal(pageStories[1]?.videoUrl, "https://example.com/video-high.mp4");
+    assert.equal(pageStories[2]?.imageUrl, "https://example.com/story-third.jpg");
     assert.equal(pageStories[2]?.id, "story-third_12345");
     assert.equal(browserCookies.length, 7);
     assert.deepEqual(browserCookies.map((cookie) => cookie.name), [
@@ -535,8 +673,8 @@ test("Instagram Stories inject full cookies, collect GraphQL slides, and close C
 
 test("automatic Instagram story selection filters seen IDs while manual modes bypass them", () => {
   const stories: InstagramStory[] = [
-    { id: "story-old", permalinkId: "old", caption: "Old", date: new Date(1_000), imageUrls: [] },
-    { id: "story-new", permalinkId: "new", caption: "New", date: new Date(2_000), imageUrls: [] },
+    { id: "story-old", permalinkId: "old", caption: "Old", date: new Date(1_000) },
+    { id: "story-new", permalinkId: "new", caption: "New", date: new Date(2_000) },
   ];
   assert.deepEqual(selectInstagramStories(stories, ["story-new", "story-old"]), []);
   assert.deepEqual(
@@ -583,43 +721,76 @@ test("WHOIS main row keeps three buttons and Red's reply includes its link", asy
 test("deleting update-channel messages fetches the matching thread and ignores unknown threads", async () => {
   const previousWebtoonChannel = process.env.CHANNEL_WEBTOON_ID;
   const previousInstagramChannel = process.env.CHANNEL_IG_ID;
+  let previousState: Buffer | undefined;
+  try {
+    previousState = await readFile(STATE_FILE);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   process.env.CHANNEL_WEBTOON_ID = "111";
   process.env.CHANNEL_IG_ID = "222";
+  const state = await loadState();
+  state.message_threads["message-mapped"] = "webtoon-thread";
+  state.message_threads["fallback-message"] = "missing";
+  await saveState(state);
   const listeners = new Map<string, (...args: unknown[]) => unknown>();
+  const fetchedIds: string[] = [];
+  const deletedIds: string[] = [];
   const client = {
     on(event: string, listener: (...args: unknown[]) => unknown) {
       listeners.set(event, listener);
       return this;
     },
-  } as unknown as Client;
-  registerEvents(client);
-  const fetchedIds: string[] = [];
-  const deletedIds: string[] = [];
-  const channel = {
-    threads: {
+    channels: {
       async fetch(id: string) {
         fetchedIds.push(id);
-        if (id === "missing") throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
-        return { delete: async () => { deletedIds.push(id); } };
+        if (id === "missing" || id === "unmapped-missing") {
+          throw Object.assign(new Error("Unknown Channel"), { code: 10003 });
+        }
+        return {
+          isThread: () => true,
+          delete: async () => { deletedIds.push(id); },
+        };
       },
     },
-  };
+  } as unknown as Client;
+  registerEvents(client);
   const handler = listeners.get(Events.MessageDelete);
   assert.ok(handler);
 
   try {
-    for (const [id, channelId] of [["webtoon-thread", "111"], ["instagram-thread", "222"], ["missing", "111"]]) {
+    for (const [id, channelId] of [
+      ["message-mapped", "111"],
+      ["instagram-thread", "222"],
+      ["fallback-message", "111"],
+      ["unmapped-missing", "111"],
+    ]) {
       await handler({
         id,
         channelId,
-        channel,
+        client,
         thread: { delete: () => { throw new Error("Should not use cached thread."); } },
         author: { id: "not-the-bot" },
       } as unknown as Message);
     }
-    assert.deepEqual(fetchedIds, ["webtoon-thread", "instagram-thread", "missing"]);
-    assert.deepEqual(deletedIds, ["webtoon-thread", "instagram-thread"]);
+    assert.deepEqual(fetchedIds, [
+      "webtoon-thread",
+      "instagram-thread",
+      "missing",
+      "fallback-message",
+      "unmapped-missing",
+    ]);
+    assert.deepEqual(deletedIds, ["webtoon-thread", "instagram-thread", "fallback-message"]);
+    const latestState = await loadState();
+    assert.equal(latestState.message_threads["message-mapped"], undefined);
+    assert.equal(latestState.message_threads["fallback-message"], undefined);
   } finally {
+    if (previousState) await writeFile(STATE_FILE, previousState);
+    else {
+      await unlink(STATE_FILE).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+      });
+    }
     if (previousWebtoonChannel === undefined) delete process.env.CHANNEL_WEBTOON_ID;
     else process.env.CHANNEL_WEBTOON_ID = previousWebtoonChannel;
     if (previousInstagramChannel === undefined) delete process.env.CHANNEL_IG_ID;

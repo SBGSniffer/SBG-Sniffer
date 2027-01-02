@@ -160,20 +160,27 @@ export function registerEvents(client: Client): void {
   client.on(Events.MessageDelete, async (message) => {
     const config = readConfig(false);
     if (message.channelId !== config.webtoonChannelId && message.channelId !== config.instagramChannelId) return;
-    if (!("threads" in message.channel)) return;
     try {
       const state = await loadState();
       const savedThreadId = state.message_threads[message.id];
-      const threadId = savedThreadId ?? message.id;
       try {
-        const thread = await message.channel.threads.fetch(threadId);
-        if (thread) await thread.delete();
-      } catch (error) {
-        if (!isUnknownThreadError(error)) throw error;
-      }
-      if (savedThreadId) {
-        delete state.message_threads[message.id];
-        await saveState(state);
+        const threadIds = [...new Set([savedThreadId, message.id].filter((id): id is string => Boolean(id)))];
+        for (const threadId of threadIds) {
+          try {
+            const channel = await message.client.channels.fetch(threadId);
+            if (channel?.isThread()) {
+              await channel.delete();
+              break;
+            }
+          } catch (error) {
+            if (!isUnknownThreadError(error)) throw error;
+          }
+        }
+      } finally {
+        if (savedThreadId) {
+          delete state.message_threads[message.id];
+          await saveState(state);
+        }
       }
     } catch (error) {
       console.warn(`Could not remove discussion thread for deleted message ${message.id}:`, error);
